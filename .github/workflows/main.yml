@@ -103,45 +103,41 @@ jobs:
                 Write-Host "Store register (current user) skipped: $($_.Exception.Message)"
               }
             }
-            # 2) Provision for future users. Correct Server 2025 syntax:
-            #    -Online -PackagePath <bundle-or-appx> -SkipLicense
-            #    (FolderPath of the staged payload also works and needs no
-            #    license file because the payload ships with its own.)
+            # 2) Provision for future users so NEW profiles (incl. the RDP
+            #    user created later) get the Store at first logon. Correct
+            #    Server 2025 syntax: -Online -PackagePath <file> -SkipLicense
+            #    (there is NO -SkipLicenseConversion on Server builds).
+            #    The staged folder holds unpacked .appx files, not a folder
+            #    DISM can use with -FolderPath ("No applicable main package"
+            #    error seen live 2026-12-26), so point -PackagePath at the
+            #    largest package file inside the staged payload.
             try {
-              $bundle = Get-ChildItem -Path $pkg.InstallLocation -Filter '*.appxbundle' -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($bundle) {
-                Add-AppxProvisionedPackage -Online -PackagePath $bundle.FullName -SkipLicense -ErrorAction Stop | Out-Null
+              $already = Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+                Where-Object { $_.PackageName -like 'Microsoft.WindowsStore*' -or $_.DisplayName -eq 'Microsoft.WindowsStore' }
+              if ($already) {
+                Write-Host 'Microsoft Store already provisioned for future users.'
               } else {
-                Add-AppxProvisionedPackage -Online -FolderPath $pkg.InstallLocation -ErrorAction Stop | Out-Null
+                $candidates = Get-ChildItem -Path $pkg.InstallLocation -Recurse -Include *.msixbundle,*.appxbundle,*.msix,*.appx -ErrorAction SilentlyContinue |
+                  Sort-Object Length -Descending
+                $target = $candidates | Select-Object -First 1
+                if ($target) {
+                  Write-Host "Provisioning Store from: $($target.FullName)"
+                  Add-AppxProvisionedPackage -Online -PackagePath $target.FullName -SkipLicense -ErrorAction Stop | Out-Null
+                  Write-Host 'Store provisioned for future users.'
+                } else {
+                  Write-Host 'No provisionable package file found in staged payload; relying on logon task.'
+                }
               }
-              Write-Host 'Store provisioned for future users.'
             } catch {
               Write-Host "Provisioning skipped: $($_.Exception.Message)"
             }
-            # 3) Guarantee the Store tile for the RDP user (created in the
-            #    next step, after this one): a logon scheduled task running
-            #    as that user re-registers the manifest inside their session.
-            #    It removes itself after a successful registration.
-            $rdpUser = $env:AISTVM_USERNAME
-            if ($rdpUser -and (Test-Path $manifest)) {
-              $scriptPath = Join-Path $env:RUNNER_TEMP 'register-store-for-user.ps1'
-              $scriptBody = @"
-          `$ErrorActionPreference = 'Continue'
-          `$manifest = '$manifest'
-          try {
-            Add-AppxPackage -Register `$manifest -DisableDevelopmentMode -ErrorAction Stop
-            Unregister-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Confirm:`$false -ErrorAction SilentlyContinue
-          } catch {
-            Write-Host "Store register failed: `$(`$_.Exception.Message)"
-          }
-          "@
-              Set-Content -Path $scriptPath -Value $scriptBody -Encoding UTF8
-              $action = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
-              $trigger = New-ScheduledTaskTrigger -AtLogOn -User $rdpUser
-              $principal = New-ScheduledTaskPrincipal -UserId $rdpUser -LogonType Interactive -RunLevel Highest
-              Register-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
-              Write-Host "Logon task AISTVM-RegisterStore queued for user $rdpUser (runs at first RDP logon)."
-            }
+            # 3) The per-user registration for the RDP account is NOT done
+            #    here: the RDP user does not exist yet at this point (it is
+            #    created in the next step), so Register-ScheduledTask fails
+            #    with "No mapping between account names and security IDs was
+            #    done" (seen live 2026-12-26). The dedicated step
+            #    "Register Microsoft Store for the RDP user" right after
+            #    user creation queues the logon task instead.
           } else {
             Write-Host 'WARNING: Microsoft Store could not be installed on this image. Continuing without it.'
           }
@@ -411,6 +407,50 @@ jobs:
             Remove-Item Env:AISTVM_RDP_PASSWORD -ErrorAction SilentlyContinue
             Remove-Item Env:TAILSCALE_AUTH_KEY -ErrorAction SilentlyContinue
           }
+      - name: Register Microsoft Store for the RDP user
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Runs AFTER the RDP user (AISTVM_USERNAME) has been created, so
+          # the account -> SID mapping exists. Queues a one-shot logon task
+          # that registers the staged Store manifest inside the RDP user's
+          # own session (this Server build has no -User switch on
+          # Add-AppxPackage), then removes itself.
+          $rdpUser = $env:AISTVM_USERNAME
+          $pkg = Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pkg) {
+            Write-Host 'WARNING: Microsoft Store payload not staged; cannot queue registration. Continuing.'
+            exit 0
+          }
+          $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+          if (-not (Test-Path $manifest)) {
+            Write-Host "WARNING: Store manifest not found at $manifest. Continuing."
+            exit 0
+          }
+          $dir = 'C:\ProgramData\AISTVM'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          icacls $dir /grant 'Users:(OI)(CI)R' | Out-Null
+          $scriptPath = Join-Path $dir 'register-store.ps1'
+          $body = @"
+          `$ErrorActionPreference = 'Continue'
+          Add-AppxPackage -Register '$manifest' -DisableDevelopmentMode -ErrorAction SilentlyContinue
+          Unregister-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Confirm:`$false -ErrorAction SilentlyContinue
+          "@
+          Set-Content -Path $scriptPath -Value $body -Encoding UTF8
+          icacls $scriptPath /grant 'Users:R' | Out-Null
+          $pwsh = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
+          if (-not $pwsh) { $pwsh = 'powershell.exe' }
+          $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
+          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $rdpUser
+          $principal = New-ScheduledTaskPrincipal -UserId $rdpUser -LogonType Interactive -RunLevel Highest
+          try {
+            Register-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Action $action -Trigger $trigger -Principal $principal -Force -ErrorAction Stop | Out-Null
+            $task = Get-ScheduledTask -TaskName 'AISTVM-RegisterStore' -ErrorAction Stop
+            Write-Host "Logon task AISTVM-RegisterStore queued for $rdpUser (state: $($task.State)). Store will register at first RDP logon."
+          } catch {
+            Write-Host "WARNING: could not queue Store logon task for $rdpUser : $($_.Exception.Message)"
+          }
+
       - name: Start lightweight system monitor
         timeout-minutes: 3
         env:
