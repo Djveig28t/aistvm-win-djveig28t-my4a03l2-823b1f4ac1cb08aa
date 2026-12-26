@@ -61,23 +61,22 @@ jobs:
           #   windows-11-arm / windows-11-vs2026-arm              (Win11 ARM64)
           # Server images ship without the Store by design (client-only), so
           # `winget install --id 9WZDNCRFJBMP` alone does nothing there. The
-          # Store payload is usually staged in the image; wsreset -i (2025)
-          # registers it, and Add-AppxPackage -Register re-registers the
-          # manifest for the session user. Windows 11 ARM already has the
-          # Store, so the first check passes immediately. Every failure is a
-          # warning only - the RDP session must never die because of the Store.
+          # Store payload is staged in the image; wsreset -i (2025) registers
+          # it. NOTE (fixed 2026-12-26 after a live run): this Server build's
+          # Appx module has NO -User parameter on Add-AppxPackage and NO
+          # -SkipLicenseConversion on Add-AppxProvisionedPackage (that switch
+          # only exists on client SKUs), so per-user registration for the RDP
+          # account is done by a scheduled task that runs the -Register
+          # command inside the RDP user's own logon session.
           function Get-StorePkg {
             Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue | Select-Object -First 1
           }
-          function Test-StoreStaged {
-            $null -ne (Get-StorePkg)
-          }
+          function Test-StoreStaged { $null -ne (Get-StorePkg) }
           $os = (Get-CimInstance Win32_OperatingSystem).Caption
           Write-Host "Image OS: $os"
           if (Test-StoreStaged) {
             Write-Host "Microsoft Store already present: $((Get-StorePkg).Version)"
           } else {
-            # Server 2025: wsreset -i provisions the staged Store payload.
             Write-Host 'Store not present; provisioning with wsreset -i ...'
             Start-Process -FilePath 'wsreset.exe' -ArgumentList '-i' -Wait -ErrorAction SilentlyContinue
             $deadline = [DateTimeOffset]::UtcNow.AddSeconds(150)
@@ -85,43 +84,63 @@ jobs:
               Start-Sleep -Seconds 5
             }
           }
-          if (-not (Test-StoreStaged)) {
-            # Fallback for images where the payload is not staged: msstore
-            # source through winget (needs the Store service, client SKUs).
-            if (Get-Command winget -ErrorAction SilentlyContinue) {
-              Write-Host 'Store payload not staged; trying winget msstore fallback ...'
-              winget install --id 9WZDNCRFJBMP -e --silent --no-upgrade --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
-              Write-Host "winget fallback exit code: $LASTEXITCODE"
-            }
+          if (-not (Test-StoreStaged) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Host 'Store payload not staged; trying winget msstore fallback ...'
+            winget install --id 9WZDNCRFJBMP -e --silent --no-upgrade --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
+            Write-Host "winget fallback exit code: $LASTEXITCODE"
           }
           if (Test-StoreStaged) {
             $pkg = Get-StorePkg
-            Write-Host "Microsoft Store staged: $($pkg.Version) at $($pkg.InstallLocation)"
-            # Register the manifest for every existing user profile, so the
-            # RDP user (created in the next step) also gets the Store tile.
             $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+            Write-Host "Microsoft Store staged: $($pkg.Version) at $($pkg.InstallLocation)"
+            # 1) Register for the current (runneradmin) profile so the package
+            #    is fully deployed, not just staged.
             if (Test-Path $manifest) {
-              $sids = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue |
-                Where-Object { $_.PSChildName -match '^S-1-5-21-' } | ForEach-Object { $_.PSChildName }
-              foreach ($sid in @($sids) + @('S-1-5-18')) {
-                try {
-                  Add-AppxPackage -Register $manifest -DisableDevelopmentMode -User $sid -ErrorAction Stop
-                  Write-Host "Store registered for user SID $sid"
-                } catch {
-                  Write-Host "Store register skipped for SID ${sid}: $($_.Exception.Message)"
-                }
+              try {
+                Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
+                Write-Host 'Store registered for current user.'
+              } catch {
+                Write-Host "Store register (current user) skipped: $($_.Exception.Message)"
               }
             }
-            # Provision for future users too (best effort; needs the payload).
+            # 2) Provision for future users. Correct Server 2025 syntax:
+            #    -Online -PackagePath <bundle-or-appx> -SkipLicense
+            #    (FolderPath of the staged payload also works and needs no
+            #    license file because the payload ships with its own.)
             try {
               $bundle = Get-ChildItem -Path $pkg.InstallLocation -Filter '*.appxbundle' -ErrorAction SilentlyContinue | Select-Object -First 1
-              $target = if ($bundle) { $bundle.FullName } else { $manifest }
-              if ($target) {
-                Add-AppxProvisionedPackage -Online -PackagePath $target -SkipLicenseConversion -ErrorAction Stop | Out-Null
-                Write-Host 'Store provisioned for future users.'
+              if ($bundle) {
+                Add-AppxProvisionedPackage -Online -PackagePath $bundle.FullName -SkipLicense -ErrorAction Stop | Out-Null
+              } else {
+                Add-AppxProvisionedPackage -Online -FolderPath $pkg.InstallLocation -ErrorAction Stop | Out-Null
               }
+              Write-Host 'Store provisioned for future users.'
             } catch {
               Write-Host "Provisioning skipped: $($_.Exception.Message)"
+            }
+            # 3) Guarantee the Store tile for the RDP user (created in the
+            #    next step, after this one): a logon scheduled task running
+            #    as that user re-registers the manifest inside their session.
+            #    It removes itself after a successful registration.
+            $rdpUser = $env:AISTVM_USERNAME
+            if ($rdpUser -and (Test-Path $manifest)) {
+              $scriptPath = Join-Path $env:RUNNER_TEMP 'register-store-for-user.ps1'
+              $scriptBody = @"
+          `$ErrorActionPreference = 'Continue'
+          `$manifest = '$manifest'
+          try {
+            Add-AppxPackage -Register `$manifest -DisableDevelopmentMode -ErrorAction Stop
+            Unregister-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Confirm:`$false -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Store register failed: `$(`$_.Exception.Message)"
+          }
+          "@
+              Set-Content -Path $scriptPath -Value $scriptBody -Encoding UTF8
+              $action = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
+              $trigger = New-ScheduledTaskTrigger -AtLogOn -User $rdpUser
+              $principal = New-ScheduledTaskPrincipal -UserId $rdpUser -LogonType Interactive -RunLevel Highest
+              Register-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+              Write-Host "Logon task AISTVM-RegisterStore queued for user $rdpUser (runs at first RDP logon)."
             }
           } else {
             Write-Host 'WARNING: Microsoft Store could not be installed on this image. Continuing without it.'
