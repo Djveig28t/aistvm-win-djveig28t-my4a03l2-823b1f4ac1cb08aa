@@ -51,42 +51,80 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Microsoft Store (winget)
-        timeout-minutes: 10
+      - name: Install Microsoft Store (all Windows versions)
+        timeout-minutes: 15
         run: |
           $ErrorActionPreference = 'Continue'
-          # ONLY install the Microsoft Store, as requested. The runner image
-          # already ships with VS Code / PowerShell 7 / Windows Terminal /
-          # Edge / VC++ runtime, so winget reports "already installed" for
-          # them; that must NOT fail this step. The Store package id is
-          # 9WZDNCRFJBMP. If it is already present, winget exits with
-          # -1978335135 (already installed) - treat that as success.
-          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Write-Host 'winget not found; trying the official App Installer bootstrap.'
-            $appInstaller = Join-Path $env:RUNNER_TEMP 'Microsoft.DesktopAppInstaller.appxbundle'
-            try {
-              Invoke-WebRequest -Uri 'https://aka.ms/getwinget' -OutFile $appInstaller
-              Add-AppxPackage -Path $appInstaller -ErrorAction Stop
-            } catch {
-              Write-Host "winget bootstrap failed: $($_.Exception.Message)"
+          # Install/provision the Microsoft Store on EVERY runner image:
+          #   windows-2025 / windows-latest / windows-2025-vs2026 (Server 2025)
+          #   windows-2022                                        (Server 2022)
+          #   windows-11-arm / windows-11-vs2026-arm              (Win11 ARM64)
+          # Server images ship without the Store by design (client-only), so
+          # `winget install --id 9WZDNCRFJBMP` alone does nothing there. The
+          # Store payload is usually staged in the image; wsreset -i (2025)
+          # registers it, and Add-AppxPackage -Register re-registers the
+          # manifest for the session user. Windows 11 ARM already has the
+          # Store, so the first check passes immediately. Every failure is a
+          # warning only - the RDP session must never die because of the Store.
+          function Get-StorePkg {
+            Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          function Test-StoreStaged {
+            $null -ne (Get-StorePkg)
+          }
+          $os = (Get-CimInstance Win32_OperatingSystem).Caption
+          Write-Host "Image OS: $os"
+          if (Test-StoreStaged) {
+            Write-Host "Microsoft Store already present: $((Get-StorePkg).Version)"
+          } else {
+            # Server 2025: wsreset -i provisions the staged Store payload.
+            Write-Host 'Store not present; provisioning with wsreset -i ...'
+            Start-Process -FilePath 'wsreset.exe' -ArgumentList '-i' -Wait -ErrorAction SilentlyContinue
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(150)
+            while (-not (Test-StoreStaged) -and [DateTimeOffset]::UtcNow -lt $deadline) {
+              Start-Sleep -Seconds 5
             }
           }
-          $store = Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue
-          if ($store) {
-            Write-Host "Microsoft Store already installed: $($store.Version)"
-          } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
-            Write-Host 'Installing Microsoft Store ...'
-            winget install --id 9WZDNCRFJBMP -e --silent --no-upgrade --accept-package-agreements --accept-source-agreements --disable-interactivity
-            $code = $LASTEXITCODE
-            if ($code -eq 0 -or $code -eq -1978335135) {
-              Write-Host 'Microsoft Store install OK (or already present).'
-            } else {
-              # Never fail the session because of the Store: the RDP session
-              # is still usable without it.
-              Write-Host "WARNING: Microsoft Store install returned exit code $code; continuing without it."
+          if (-not (Test-StoreStaged)) {
+            # Fallback for images where the payload is not staged: msstore
+            # source through winget (needs the Store service, client SKUs).
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              Write-Host 'Store payload not staged; trying winget msstore fallback ...'
+              winget install --id 9WZDNCRFJBMP -e --silent --no-upgrade --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
+              Write-Host "winget fallback exit code: $LASTEXITCODE"
+            }
+          }
+          if (Test-StoreStaged) {
+            $pkg = Get-StorePkg
+            Write-Host "Microsoft Store staged: $($pkg.Version) at $($pkg.InstallLocation)"
+            # Register the manifest for every existing user profile, so the
+            # RDP user (created in the next step) also gets the Store tile.
+            $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+            if (Test-Path $manifest) {
+              $sids = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue |
+                Where-Object { $_.PSChildName -match '^S-1-5-21-' } | ForEach-Object { $_.PSChildName }
+              foreach ($sid in @($sids) + @('S-1-5-18')) {
+                try {
+                  Add-AppxPackage -Register $manifest -DisableDevelopmentMode -User $sid -ErrorAction Stop
+                  Write-Host "Store registered for user SID $sid"
+                } catch {
+                  Write-Host "Store register skipped for SID ${sid}: $($_.Exception.Message)"
+                }
+              }
+            }
+            # Provision for future users too (best effort; needs the payload).
+            try {
+              $bundle = Get-ChildItem -Path $pkg.InstallLocation -Filter '*.appxbundle' -ErrorAction SilentlyContinue | Select-Object -First 1
+              $target = if ($bundle) { $bundle.FullName } else { $manifest }
+              if ($target) {
+                Add-AppxProvisionedPackage -Online -PackagePath $target -SkipLicenseConversion -ErrorAction Stop | Out-Null
+                Write-Host 'Store provisioned for future users.'
+              }
+            } catch {
+              Write-Host "Provisioning skipped: $($_.Exception.Message)"
             }
           } else {
-            Write-Host 'WARNING: winget unavailable; Microsoft Store not installed. Continuing.'
+            Write-Host 'WARNING: Microsoft Store could not be installed on this image. Continuing without it.'
           }
 
       - name: Configure private RDP and Tailscale
