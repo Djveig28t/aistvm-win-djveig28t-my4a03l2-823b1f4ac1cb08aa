@@ -51,14 +51,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Microsoft tools (winget)
-        timeout-minutes: 20
+      - name: Install Microsoft Store (winget)
+        timeout-minutes: 10
         run: |
           $ErrorActionPreference = 'Continue'
-          # Install the Microsoft toolset with winget (Windows Package
-          # Manager): VS Code, PowerShell 7, Windows Terminal, Edge and the
-          # VC++ runtime. A failed optional app only warns; VS Code and
-          # PowerShell 7 are required for the session to be useful.
+          # ONLY install the Microsoft Store, as requested. The runner image
+          # already ships with VS Code / PowerShell 7 / Windows Terminal /
+          # Edge / VC++ runtime, so winget reports "already installed" for
+          # them; that must NOT fail this step. The Store package id is
+          # 9WZDNCRFJBMP. If it is already present, winget exits with
+          # -1978335135 (already installed) - treat that as success.
           if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
             Write-Host 'winget not found; trying the official App Installer bootstrap.'
             $appInstaller = Join-Path $env:RUNNER_TEMP 'Microsoft.DesktopAppInstaller.appxbundle'
@@ -69,33 +71,23 @@ jobs:
               Write-Host "winget bootstrap failed: $($_.Exception.Message)"
             }
           }
-          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            throw 'winget is unavailable on this runner image; cannot install Microsoft tools.'
-          }
-          winget source update --accept-source-agreements | Out-Null
-          $apps = @(
-            @{ Id = 'Microsoft.VisualStudioCode';    Required = $true;  Label = 'Visual Studio Code' },
-            @{ Id = 'Microsoft.PowerShell';          Required = $true;  Label = 'PowerShell 7' },
-            @{ Id = 'Microsoft.WindowsTerminal';     Required = $false; Label = 'Windows Terminal' },
-            @{ Id = 'Microsoft.Edge';                Required = $false; Label = 'Microsoft Edge' },
-            @{ Id = 'Microsoft.VCRedist.2015+.x64';  Required = $false; Label = 'VC++ Redistributable x64' }
-          )
-          $failed = @()
-          foreach ($app in $apps) {
-            Write-Host "Installing $($app.Label) ($($app.Id)) ..."
-            winget install --id $app.Id -e --silent --no-upgrade --accept-package-agreements --accept-source-agreements --disable-interactivity
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "WARNING: $($app.Label) install failed with exit code $LASTEXITCODE."
-              $failed += $app
+          $store = Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue
+          if ($store) {
+            Write-Host "Microsoft Store already installed: $($store.Version)"
+          } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host 'Installing Microsoft Store ...'
+            winget install --id 9WZDNCRFJBMP -e --silent --no-upgrade --accept-package-agreements --accept-source-agreements --disable-interactivity
+            $code = $LASTEXITCODE
+            if ($code -eq 0 -or $code -eq -1978335135) {
+              Write-Host 'Microsoft Store install OK (or already present).'
+            } else {
+              # Never fail the session because of the Store: the RDP session
+              # is still usable without it.
+              Write-Host "WARNING: Microsoft Store install returned exit code $code; continuing without it."
             }
+          } else {
+            Write-Host 'WARNING: winget unavailable; Microsoft Store not installed. Continuing.'
           }
-          foreach ($app in $failed) {
-            if ($app.Required) { throw "Required Microsoft tool failed to install: $($app.Label)" }
-          }
-          if ($failed.Count -gt 0) {
-            Write-Host "Continuing without: $(($failed | ForEach-Object { $_.Label }) -join ', ')"
-          }
-          Write-Host 'Microsoft tools installed (VS Code, PowerShell 7, Windows Terminal, Edge, VC++ runtime).'
 
       - name: Configure private RDP and Tailscale
         id: prepare
