@@ -39,6 +39,8 @@ jobs:
     env:
       AISTVM_USERNAME: "aistuser"
       AISTVM_DURATION_MINUTES: "360"
+      # Muốn đổi hình nền thì thay link ảnh .jpg ở đây
+      AISTVM_WALLPAPER_URL: "https://www.windowslatest.com/wp-content/uploads/2024/05/Bloom-wallpaper-Light.jpg"
     steps:
       - name: Establish hard job deadline
         run: |
@@ -450,6 +452,60 @@ jobs:
           } catch {
             Write-Host "WARNING: could not queue Store logon task for $rdpUser : $($_.Exception.Message)"
           }
+
+      - name: Set wallpaper and desktop icons
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Cho phép hiện hình nền trong phiên RDP
+          Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name fNoRemoteDesktopWallpaper -Value 0 -Type DWord
+          $dir = 'C:\ProgramData\AISTVM'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          icacls $dir /grant 'Users:(OI)(CI)R' | Out-Null
+          # Tải hình nền; lỗi thì dùng hình có sẵn của Windows
+          $wall = "$dir\wallpaper.jpg"
+          try {
+            Invoke-WebRequest -Uri $env:AISTVM_WALLPAPER_URL -OutFile $wall -UserAgent 'Mozilla/5.0' -TimeoutSec 60 -ErrorAction Stop
+            $bytes = [IO.File]::ReadAllBytes($wall)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xFF -or $bytes[1] -ne 0xD8) { throw 'Not a JPG file.' }
+            Write-Host 'Wallpaper downloaded.'
+          } catch {
+            Write-Host "Wallpaper download failed: $($_.Exception.Message). Using built-in image."
+            Copy-Item "$env:WINDIR\Web\Wallpaper\Windows\img0.jpg" $wall -Force
+          }
+          $script = "$dir\desktop.ps1"
+          @'
+          Start-Sleep -Seconds 10
+          # Chỉ giữ shortcut Chrome
+          $desks = "$env:PUBLIC\Desktop", [Environment]::GetFolderPath('Desktop')
+          Get-ChildItem $desks -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in '.lnk','.url' -and $_.BaseName -ne 'Google Chrome' } |
+            Remove-Item -Force
+          $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+          $lnk = "$env:PUBLIC\Desktop\Google Chrome.lnk"
+          if ((Test-Path $chrome) -and -not (Test-Path $lnk)) {
+            $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+            $s.TargetPath = $chrome
+            $s.Save()
+          }
+          # Hiện Thùng rác
+          $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel'
+          if (-not (Test-Path $k)) { New-Item $k -Force | Out-Null }
+          Set-ItemProperty $k -Name '{645FF040-5081-101B-9F08-00AA002F954E}' -Value 0 -Type DWord
+          # Đặt hình nền (kiểu Fill)
+          $img = 'C:\ProgramData\AISTVM\wallpaper.jpg'
+          if (Test-Path $img) {
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name WallpaperStyle -Value '10'
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name TileWallpaper -Value '0'
+            $api = Add-Type -Name Wp -Namespace Win32 -PassThru -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SystemParametersInfo(int a, int b, string c, int d);'
+            $null = $api::SystemParametersInfo(20, 0, $img, 3)
+          }
+          Unregister-ScheduledTask -TaskName 'AISTVM-Desktop' -Confirm:$false
+          '@ | Set-Content -Path $script -Encoding UTF8
+          $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $script"
+          $t = New-ScheduledTaskTrigger -AtLogOn -User $env:AISTVM_USERNAME
+          $p = New-ScheduledTaskPrincipal -UserId $env:AISTVM_USERNAME -LogonType Interactive -RunLevel Highest
+          Register-ScheduledTask -TaskName 'AISTVM-Desktop' -Action $a -Trigger $t -Principal $p -Force | Out-Null
 
       - name: Start lightweight system monitor
         timeout-minutes: 3
