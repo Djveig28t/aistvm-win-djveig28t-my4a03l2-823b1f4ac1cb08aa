@@ -462,17 +462,50 @@ jobs:
           $dir = 'C:\ProgramData\AISTVM'
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
           icacls $dir /grant 'Users:(OI)(CI)R' | Out-Null
-          # Tải hình nền; lỗi thì dùng hình có sẵn của Windows
+          # Ưu tiên wallpaper.png trong repo, sau đó tới link, cuối cùng là ảnh Windows
           $wall = "$dir\wallpaper.jpg"
-          try {
-            Invoke-WebRequest -Uri $env:AISTVM_WALLPAPER_URL -OutFile $wall -UserAgent 'Mozilla/5.0' -TimeoutSec 60 -ErrorAction Stop
-            $bytes = [IO.File]::ReadAllBytes($wall)
-            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xFF -or $bytes[1] -ne 0xD8) { throw 'Not a JPG file.' }
-            Write-Host 'Wallpaper downloaded.'
-          } catch {
-            Write-Host "Wallpaper download failed: $($_.Exception.Message). Using built-in image."
-            Copy-Item "$env:WINDIR\Web\Wallpaper\Windows\img0.jpg" $wall -Force
+          $repoWall = Join-Path $env:GITHUB_WORKSPACE 'wallpaper.png'
+          if (Test-Path $repoWall) {
+            Copy-Item $repoWall "$dir\wallpaper.png" -Force
+            Write-Host 'Using wallpaper.png from the repository.'
+          } else {
+            try {
+              Invoke-WebRequest -Uri $env:AISTVM_WALLPAPER_URL -OutFile $wall -UserAgent 'Mozilla/5.0' -TimeoutSec 60 -ErrorAction Stop
+              $bytes = [IO.File]::ReadAllBytes($wall)
+              if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xFF -or $bytes[1] -ne 0xD8) { throw 'Not a JPG file.' }
+              Write-Host 'Wallpaper downloaded.'
+            } catch {
+              Write-Host "Wallpaper download failed: $($_.Exception.Message). Using built-in image."
+              Copy-Item "$env:WINDIR\Web\Wallpaper\Windows\img0.jpg" $wall -Force
+            }
           }
+          # Ghim ứng dụng lên taskbar (phải đặt trước lần đăng nhập đầu tiên)
+          $layout = "$dir\taskbar.xml"
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LayoutModificationTemplate
+              xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"
+              xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"
+              xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"
+              xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"
+              Version="1">
+            <CustomTaskbarLayoutCollection PinListPlacement="Replace">
+              <defaultlayout:TaskbarLayout>
+                <taskbar:TaskbarPinList>
+                  <taskbar:DesktopApp DesktopApplicationID="Microsoft.Windows.Explorer" />
+                  <taskbar:DesktopApp DesktopApplicationLinkPath="%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk" />
+                  <taskbar:UWA AppUserModelID="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" />
+                  <taskbar:UWA AppUserModelID="Microsoft.WindowsStore_8wekyb3d8bbwe!App" />
+                  <taskbar:DesktopApp DesktopApplicationLinkPath="%APPDATA%\Microsoft\Windows\Start Menu\Programs\Accessories\Notepad.lnk" />
+                </taskbar:TaskbarPinList>
+              </defaultlayout:TaskbarLayout>
+            </CustomTaskbarLayoutCollection>
+          </LayoutModificationTemplate>
+          '@ | Set-Content -Path $layout -Encoding UTF8
+          $explorerPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+          if (-not (Test-Path $explorerPolicy)) { New-Item -Path $explorerPolicy -Force | Out-Null }
+          Set-ItemProperty $explorerPolicy -Name StartLayoutFile -Value $layout -Type ExpandString
+          Set-ItemProperty $explorerPolicy -Name LockedStartLayout -Value 1 -Type DWord
           $script = "$dir\desktop.ps1"
           @'
           Start-Sleep -Seconds 10
@@ -493,10 +526,12 @@ jobs:
           if (-not (Test-Path $k)) { New-Item $k -Force | Out-Null }
           Set-ItemProperty $k -Name '{645FF040-5081-101B-9F08-00AA002F954E}' -Value 0 -Type DWord
           # Đặt hình nền (kiểu Fill)
-          $img = 'C:\ProgramData\AISTVM\wallpaper.jpg'
+          $img = 'C:\ProgramData\AISTVM\wallpaper.png'
+          if (-not (Test-Path $img)) { $img = 'C:\ProgramData\AISTVM\wallpaper.jpg' }
           if (Test-Path $img) {
             Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name WallpaperStyle -Value '10'
             Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name TileWallpaper -Value '0'
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name JPEGImportQuality -Value 100 -Type DWord
             $api = Add-Type -Name Wp -Namespace Win32 -PassThru -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SystemParametersInfo(int a, int b, string c, int d);'
             $null = $api::SystemParametersInfo(20, 0, $img, 3)
           }
